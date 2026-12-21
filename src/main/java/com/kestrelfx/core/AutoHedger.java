@@ -1,7 +1,9 @@
 package com.kestrelfx.core;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Hedges client sweep fills by tracking fills on the LP child orders that make up the sweep.
@@ -10,10 +12,15 @@ import java.util.Map;
  * ExecutionReport messages. The hedger converts newly filled quantity into hedge instructions for
  * the warehouse / auto-hedge strategy.
  *
- * <p>Known issue (KFX-131): after a session recovery an LP may replay ExecutionReports out of
- * order. This implementation derives the newly filled quantity from {@code lastQty} whenever the
- * report's {@code cumQty} does not advance beyond the highest cumulative quantity seen, which
- * double-counts a partial fill that was already included in a later cumulative quantity.
+ * <p>LP ExecutionReports can be replayed after a session recovery, duplicated or delivered out of
+ * order. For each LP child order the hedger tracks:
+ * <ul>
+ *   <li>the set of {@code ExecID}s already processed, so a replayed report is ignored; and</li>
+ *   <li>the highest cumulative quantity ({@code CumQty}) already hedged, so a late report whose
+ *       cumulative quantity is already covered by a newer report is ignored.</li>
+ * </ul>
+ * The hedged quantity for a parent sweep can therefore never exceed the cumulative filled quantity
+ * reported by its LP child orders.
  */
 public final class AutoHedger {
 
@@ -23,10 +30,13 @@ public final class AutoHedger {
 
     private static final class ChildOrderState {
         long highestCumQty;
+        final Set<String> seenExecIds = new HashSet<>();
     }
 
     private final Map<String, ChildOrderState> childOrders = new HashMap<>();
     private final Map<String, Long> hedgedByParent = new HashMap<>();
+    private long duplicateReportsIgnored;
+    private long outOfOrderReportsIgnored;
 
     /**
      * Processes an LP execution report and returns the hedge instruction for the newly filled
@@ -38,18 +48,22 @@ public final class AutoHedger {
         }
         ChildOrderState state = childOrders.computeIfAbsent(report.clOrdId(), k -> new ChildOrderState());
 
-        long newlyFilled;
-        if (report.cumQty() > state.highestCumQty) {
-            newlyFilled = report.cumQty() - state.highestCumQty;
-            state.highestCumQty = report.cumQty();
-        } else {
-            // Report did not advance CumQty: assume it is a late partial that we have not hedged.
-            newlyFilled = report.lastQty();
-        }
-
-        if (newlyFilled <= 0) {
+        if (!state.seenExecIds.add(report.execId())) {
+            duplicateReportsIgnored++;
             return null;
         }
+
+        if (report.cumQty() <= state.highestCumQty) {
+            // Late or out-of-order report: its fill is already included in a higher CumQty we hedged.
+            if (report.lastQty() > 0) {
+                outOfOrderReportsIgnored++;
+            }
+            return null;
+        }
+
+        long newlyFilled = report.cumQty() - state.highestCumQty;
+        state.highestCumQty = report.cumQty();
+
         hedgedByParent.merge(report.parentOrderId(), newlyFilled, Long::sum);
         return new HedgeInstruction(report.parentOrderId(), report.lpId(), report.side(), newlyFilled);
     }
@@ -57,5 +71,15 @@ public final class AutoHedger {
     /** Total quantity hedged so far for a client sweep order. */
     public long hedgedQuantity(String parentOrderId) {
         return hedgedByParent.getOrDefault(parentOrderId, 0L);
+    }
+
+    /** Number of replayed reports ignored because their ExecID was already processed. */
+    public long duplicateReportsIgnored() {
+        return duplicateReportsIgnored;
+    }
+
+    /** Number of late reports ignored because their cumulative quantity was already hedged. */
+    public long outOfOrderReportsIgnored() {
+        return outOfOrderReportsIgnored;
     }
 }
