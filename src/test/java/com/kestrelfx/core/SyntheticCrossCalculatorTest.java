@@ -50,4 +50,36 @@ class SyntheticCrossCalculatorTest {
     void symbolIsEurSgd() {
         assertEquals("EUR/SGD", calculator.crossSymbol());
     }
+
+    @Test
+    void fixedPointHotPathMatchesDecimalResult() {
+        long[] out = new long[2];
+        calculator.calculate(
+                FixedPoint.parse("1.08420"), FixedPoint.parse("1.08430"),
+                FixedPoint.parse("1.34500"), FixedPoint.parse("1.34520"), out);
+
+        assertEquals(FixedPoint.parse("1.458249"), out[SyntheticCrossCalculator.BID]);
+        assertEquals(FixedPoint.parse("1.45860036"), out[SyntheticCrossCalculator.ASK]);
+    }
+
+    @Test
+    void fixedPointHotPathReusesCallerOwnedOutput() {
+        long[] out = new long[2];
+        for (int i = 0; i < 1_000; i++) {
+            long skew = i * 10L; // walk the EUR/USD bid up by 0.0000001 per tick
+            calculator.calculate(
+                    FixedPoint.parse("1.08420") + skew, FixedPoint.parse("1.08430") + skew,
+                    FixedPoint.parse("1.34500"), FixedPoint.parse("1.34520"), out);
+            assertEquals(FixedPoint.multiplyPrices(FixedPoint.parse("1.08420") + skew, FixedPoint.parse("1.34500")),
+                    out[SyntheticCrossCalculator.BID]);
+        }
+    }
+
+    @Test
+    void fixedPointHotPathRejectsCrossedLeg() {
+        long[] out = new long[2];
+        assertThrows(IllegalArgumentException.class, () -> calculator.calculate(
+                FixedPoint.parse("1.08440"), FixedPoint.parse("1.08430"),
+                FixedPoint.parse("1.34500"), FixedPoint.parse("1.34520"), out));
+    }
 }
